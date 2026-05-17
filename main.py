@@ -3,21 +3,19 @@
 업비트 SMC 자동매매 시스템 메인 엔트리 포인트 (main.py)
 
 이 파일은 시스템의 심장이자 지휘소입니다.
-환경 변수(.env)로부터 키를 읽어와 비동기 API 핸들러를 열고, 
-업비트 원화 마켓에서 가장 거래대금이 활발한 상위 5개 코인을 동적으로 스캔하여 매매 봇을 배치합니다.
+환경 변수(.env)로부터 키를 읽어와 비동기 API 핸들러를 열고,
+유동성과 안전성이 극대화된 대장주 비트코인(KRW-BTC) 단일 종목만을 타겟팅하여 매매 봇을 집중 배치합니다.
 
 [핵심 시스템 구조]
-1. [동적 코인 스캐너]
-   - 30분마다 업비트 원화 마켓의 모든 코인의 24시간 누적 거래대금을 실시간 쿼리하여, 
-     유동성이 가장 높고 거래가 활발한 상위 5종 코인을 선발합니다.
+1. [비트코인 전용 집중 매매 모드]
+   - 동적 다중 코인 거래 리스크를 원천 배제하고 오직 비트코인(KRW-BTC)만을 전담 타겟으로 삼아
+     SMC(Smart Money Concepts) 및 XGBoost AI 필터를 연쇄 집행합니다.
 2. [다중 봇 라이프사이클 매니저 (UpbitSymbolManager)]
-   - 새로이 선발된 상위 5종 중 기존에 이미 매수 포지션을 쥐고 있는 봇(IN_POSITION)이 있다면 
-     강제 탈락을 유보하고 안전하게 포지션을 보존(스위칭 방어)합니다.
-   - 포지션이 없는 대기 상태(MONITORING 등)의 봇 중 거래대금 순위에서 밀려난 코인은 안전하게 종료하고, 
-     새로운 상위권 코인을 대상으로 봇 인스턴스를 동적 생성합니다.
+   - 비트코인 봇의 생명 주기를 엄격히 관리하며 기동 시 AI 모델 가중치 파일(smc_ai_filter.json)을 로드하여 주입합니다.
+   - 혹시 모드 전환 전 타 종목 포지션 보유 상태(IN_POSITION)였다면 강제 청산 방지 쉴드막으로 잔여 거래를 보호합니다.
 3. [통합 실시간 웹소켓 배분]
-   - 5종 코인의 실시간 시세를 일괄 수신하는 통합 웹소켓 채널을 가동하고, 
-     데이터가 도달할 때마다 해당 코인 봇의 process_ws_ticker를 비차단(Non-blocking)으로 트리거합니다.
+   - 비트코인의 실시간 체결 시세를 일괄 수신하는 통합 웹소켓 채널을 가동하고,
+     데이터가 도달할 때마다 해당 봇의 process_ws_ticker를 비차단(Non-blocking)으로 트리거합니다.
 """
 
 import os
@@ -106,89 +104,65 @@ class UpbitSymbolManager:
         logger.info("=== 시스템 모든 모듈 백그라운드 동기화 가동 성공 ===")
 
     async def _scan_loop(self):
-        """30분마다 동적으로 거래대금 상위 5종 코인을 검색하여 교체 제어합니다."""
+        """30분마다 비트코인 봇의 작동 및 건강 상태를 체크하고 동기화 상태를 유지합니다."""
         while self._running:
             try:
                 await asyncio.sleep(1800)  # 30분 (1800초) 대기
                 if self._running:
-                    logger.info("🕒 30분 주기 도달 ➔ 원화 마켓 거래대금 상위 코인 갱신 스캔 시작")
+                    logger.info("🕒 30분 주기 도달 ➔ 비트코인 단일 봇 상태 및 동기화 감시 개시")
                     await self._scan_and_update_symbols()
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error(f"[Manager] 코인 스캔 루프 중 예외 발생: {e}")
+                logger.error(f"[Manager] 비트코인 모니터링 루프 중 예외 발생: {e}")
                 await asyncio.sleep(60)
 
     async def _scan_and_update_symbols(self):
-        """업비트 원화 마켓의 모든 종목 중 24시간 거래대금 상위 5종을 스캔하여 봇들을 동적 교체합니다."""
+        """비트코인(KRW-BTC) 단일 종목만을 타겟으로 고정하여 봇 인스턴스를 유지 및 관리합니다."""
         try:
-            # 1단계: 전체 마켓 정보 가져오기
-            all_markets = await self.api_handler.api.get_market_all()
-            if "error" in all_markets:
-                logger.error(f"[Scanner] 전체 마켓 목록 조회 실패: {all_markets}")
-                return
+            target_symbol = "KRW-BTC"
+            logger.info(f"🔥 [Manager] 단일 자산 집중 타겟팅 활성화 ➔ 대상: {target_symbol}")
 
-            # 원화(KRW) 마켓 종목 코드만 발라내기
-            krw_symbols = [m["market"] for m in all_markets if m["market"].startswith("KRW-")]
-            if not krw_symbols:
-                return
-
-            # 2단계: 전체 원화 코인의 실시간 Ticker 조회 (24시간 누적 거래대금 기준 정렬용)
-            tickers = await self.api_handler.api.get_ticker(krw_symbols)
-            if "error" in tickers:
-                logger.error(f"[Scanner] Ticker 조회 실패: {tickers}")
-                return
-
-            # 24시간 거래대금(acc_trade_price_24h) 기준 내림차순 정렬
-            sorted_tickers = sorted(
-                tickers,
-                key=lambda x: float(x.get("acc_trade_price_24h", 0.0)),
-                reverse=True
-            )
-
-            # 상위 5개 코인 선정
-            top_5_symbols = [t["market"] for t in sorted_tickers[:5]]
-            logger.info(f"🔥 [Scanner] 실시간 거래대금 상위 5개 종목 선정: {top_5_symbols}")
-
-            # 3단계: 안전한 봇 인스턴스 전환(스위칭) 제어
             new_bots = {}
 
-            # 기존 가동 중인 봇과 신규 스캔된 5종 대조
-            for symbol in top_5_symbols:
-                if symbol in self.bots:
-                    # 기존에 돌던 코인은 인스턴스를 유지
-                    new_bots[symbol] = self.bots.pop(symbol)
+            # 비트코인 봇이 이미 가동 중인지 체크
+            if target_symbol in self.bots:
+                # 기존 가동되던 봇은 인스턴스 그대로 유지
+                new_bots[target_symbol] = self.bots.pop(target_symbol)
+            else:
+                # 새로 봇 인스턴스를 생성하고 즉시 비동기 백그라운드 태스크 기동
+                bot = V1SmcBot(
+                    symbol=target_symbol,
+                    api_handler=self.api_handler,
+                    webhook_url=self.webhook_url,
+                    ai_model=self.ai_model
+                )
+                logger.info(f"🆕 [Manager] {target_symbol} 전용 SMC 봇 생성 및 초기 셋업 개시")
+                success = await bot.setup()
+                if success:
+                    await bot.start()
+                    new_bots[target_symbol] = bot
                 else:
-                    # 새로 진입한 코인은 봇 인스턴스 신규 생성 및 즉시 기동
-                    bot = V1SmcBot(symbol=symbol, api_handler=self.api_handler, webhook_url=self.webhook_url, ai_model=self.ai_model)
-                    logger.info(f"🆕 [Manager] {symbol} 종목이 상위권에 진입 ➔ 신규 SMC 봇 생성 및 초기 셋업 시작")
-                    success = await bot.setup()
-                    if success:
-                        await bot.start()
-                        new_bots[symbol] = bot
-                    else:
-                        logger.error(f"❌ [Manager] {symbol} 봇 셋업 실패로 제외 처리합니다.")
+                    logger.error(f"❌ [Manager] {target_symbol} 봇 초기 셋업 실패!")
 
-            # 순위에서 밀려 탈락한 기존 봇들의 안전 조치
+            # 비트코인 이외에 타 종목 봇이 가동 중인 경우 강제종료 및 청산 유예 처리 (방어 쉴드)
             for symbol, old_bot in self.bots.items():
                 if old_bot.state == "IN_POSITION":
-                    # 매우 중요: 순위에서 밀렸더라도 현재 포지션을 쥐고 롱 매매 중이라면 강제 청산 방지를 위해 유지!
-                    logger.warning(f"🛡️ [Manager] {symbol} 코인은 거래대금 5위권에서 제외되었으나 포지션 보유 중(IN_POSITION)이므로 안전을 위해 강제 종료를 유보하고 관망을 지속합니다.")
+                    logger.warning(f"🛡️ [Manager] {symbol} 종목은 비타겟 자산이나 현재 포지션 보유 중(IN_POSITION)이므로 안전을 위해 강제 종료를 유보하고 관망을 지속합니다.")
                     new_bots[symbol] = old_bot
                 else:
-                    # 대기 상태 등 포지션이 없다면 안전하게 백그라운드 감시 루프를 끄고 봇 인스턴스 정거(Shutdown)
-                    logger.info(f"🍂 [Manager] {symbol} 코인은 거래대금 저하로 탈락 ➔ 봇 백그라운드 태스크 안전 종료 처리")
-                    await old_bot.shutdown(reason="거래대금 순위 하락에 의한 정거")
+                    logger.info(f"🍂 [Manager] {symbol} 비타겟 코인 정거 ➔ 봇 백그라운드 태스크 안전 종료 처리")
+                    await old_bot.shutdown(reason="비트코인 전용 타겟 집중 전환에 의한 정거")
 
             self.bots = new_bots
             logger.info(f"📊 [Manager] 현재 가동 중인 다중 SMC 봇 리스트: {list(self.bots.keys())}")
 
-            # 4단계: 실시간 웹소켓 구독 목록 변경 적용 (동적으로 업비트에 새 구독 패킷 전송 유도)
+            # 실시간 웹소켓 구독 목록 변경 적용 (비트코인만 구독)
             if self._running and self.api_handler._ws_running:
                 await self.api_handler.update_ws_markets(list(self.bots.keys()))
 
         except Exception as e:
-            logger.error(f"[Scanner] 코인 스캔 및 스위칭 업데이트 중 예외 발생: {e}", exc_info=True)
+            logger.error(f"[Scanner] 비트코인 봇 동기화 업데이트 중 예외 발생: {e}", exc_info=True)
 
     async def _websocket_callback(self, data: dict):
         """
