@@ -1,2 +1,12 @@
-#필요한 라이브러리 한꺼번에 설치
-#pip install -r requirements.txt
+# 가상자산 자동매매 봇 구동에 필요한 라이브러리 목록
+# pip install -r requirements.txt
+
+aiohttp>=3.9.5
+PyJWT>=2.8.0
+pandas>=2.2.2
+numpy>=1.26.4
+pyyaml>=6.0.1
+python-dotenv>=1.0.1
+websockets>=12.0
+xgboost>=2.0.3
+scikit-learn>=1.4.2
