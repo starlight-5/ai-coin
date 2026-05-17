@@ -728,12 +728,28 @@ class V1SmcBot:
             row["label"] = label
             row["symbol"] = self.symbol
             
-            # 중복 적재 방어 장치 (Redundancy Shield)
+            # 중복 적재 방어 장치 (Redundancy Shield) 및 자동 마이그레이션 쉴드
             if os.path.isfile(csv_path):
-                df_existing = pd.read_csv(csv_path)
-                if "entry_time" in df_existing.columns and row["entry_time"] in df_existing["entry_time"].values:
-                    logger.info(f"🛡️ [SMC AI 중복 방어] 이미 기록된 매매 데이터입니다 (진입시각: {row['entry_time']}). 스킵합니다.")
-                    return
+                try:
+                    df_existing = pd.read_csv(csv_path)
+                    if "entry_time" in df_existing.columns and row["entry_time"] in df_existing["entry_time"].values:
+                        logger.info(f"🛡️ [SMC AI 중복 방어] 이미 기록된 매매 데이터입니다 (진입시각: {row['entry_time']}). 스킵합니다.")
+                        return
+                except Exception as read_err:
+                    logger.warning(f"⚠️ [SMC AI 데이터 유실/구조 크래시 감지] 기존 CSV 토큰화 토큰 불일치 오류 ({read_err}). 손상된 CSV를 안전하게 자동 마이그레이션 백업하고 새롭게 데이터베이스를 정비합니다.")
+                    try:
+                        import shutil
+                        import datetime
+                        backup_path = csv_path + f".backup_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                        shutil.copy(csv_path, backup_path)
+                        logger.info(f"💾 [CSV 백업 성공] 손상된 데이터 원본을 백업했습니다: {backup_path}")
+                    except Exception as backup_err:
+                        logger.error(f"❌ [CSV 백업 실패] 백업 복사 실패: {backup_err}")
+                    
+                    try:
+                        os.remove(csv_path)
+                    except Exception:
+                        pass
             
             df_row = pd.DataFrame([row])
             file_exists = os.path.isfile(csv_path)
