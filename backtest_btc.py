@@ -168,7 +168,11 @@ async def get_btc_candles(target_count: int = 10000) -> list:
             
         all_candles.extend(day_candles)
         fetched += len(day_candles)
-        logger.info(f"   -> 비트코인 캔들 {fetched} / {target_count}개 수집 중...")
+        
+        # 1년치 대량 수집 시 터미널 마비 방지를 위해 2000개 단위 또는 완료 시점에 정밀 보고
+        if fetched % 2000 == 0 or fetched >= target_count:
+            pct = (fetched / target_count) * 100
+            logger.info(f"   -> 🚀 비트코인 시세 대량 수집 진행률: {pct:.1f}% ({fetched:,} / {target_count:,}개 수집 완료)")
         
         if len(day_candles) < count_to_fetch:
             break
@@ -200,11 +204,12 @@ class SMCBtcBacktester:
     """
     실거래 V1SmcBot과 100% 동일하게 동작하는 비트코인 백테스팅 시뮬레이터입니다.
     """
-    def __init__(self, candles_1m: list, initial_capital: float = 10000000.0, use_ai_filter: bool = False):
+    def __init__(self, candles_1m: list, initial_capital: float = 10000000.0, use_ai_filter: bool = False, overwrite_csv: bool = False):
         self.candles = candles_1m
         self.initial_capital = initial_capital
         self.capital = initial_capital
         self.use_ai_filter = use_ai_filter
+        self.overwrite_csv = overwrite_csv
         
         self.state = "MONITORING" # MONITORING, STANDBY, IN_POSITION, COOLDOWN
         self.active_poi = None
@@ -218,6 +223,16 @@ class SMCBtcBacktester:
         # AI 피처 계산용 무부하 Mock 봇 인스턴스 바인딩 (동일 피처 연산 보장)
         self.mock_bot = V1SmcBot(symbol="KRW-BTC", api_handler=None, webhook_url=None)
         
+        # CSV 새로 쓰기(Overwrite) 쉴드 작동
+        if self.overwrite_csv:
+            csv_path = os.path.join(PROJECT_ROOT, "ai", "trading_data_for_ai.csv")
+            if os.path.exists(csv_path):
+                try:
+                    os.remove(csv_path)
+                    logger.info(f"💾 [SMC AI 데이터 리셋] 덮어쓰기(Overwrite)가 활성화되어 기존 매매 데이터셋 파일을 깨끗이 지우고 처음부터 새로 씁니다: {csv_path}")
+                except Exception as e:
+                    logger.error(f"[SMC AI 데이터 리셋 에러] CSV 파일 초기화 실패: {e}")
+                    
         # AI 필터 가중치 로드
         self.ai_model = None
         if self.use_ai_filter:
@@ -553,23 +568,19 @@ class SMCBtcBacktester:
 
 async def main():
     print("\n" + "="*70)
-    print(" [SYSTEM] BTC-KRW SMC Backtesting & AI Simulation Process Initiated")
+    print(" [SYSTEM] BTC-KRW SMC Feature Collection Engine (backtest_btc.py)")
     print("="*70)
     
-    # 1. 테스트 기간 입력받기 (중복 수집 및 불필요 다운로드 차단용)
-    days_input = input("💡 백테스트 및 시뮬레이션을 수행할 기간(일수)을 입력하세요 [기본값: 35] (엔터 입력 시 35일): ").strip()
-    test_days = 35
+    # 1. 학습 피처 수집 기간(일수) 입력받기
+    days_input = input("💡 학습용 피처 데이터를 수집할 기간(일수)을 입력하세요 [기본값: 300] (엔터 입력 시 300일 = 10개월): ").strip()
+    test_days = 300
     if days_input.isdigit():
         test_days = int(days_input)
     
     target_count = test_days * 1440 # 1일 = 1440분봉
     print(f"📊 수집 및 분석 목표 분봉 캔들 갯수: {target_count:,}개 ({test_days}일분)")
     
-    # 2. AI 필터 활성화 여부 선택
-    ai_input = input("🤖 이미 학습된 XGBoost AI 필터를 활성화하여 백테스트를 돌릴까요? (y: AI필터 테스트만 수행 / n: 기본 백테스트 및 피처 수집) [y/n] [기본값: n]: ").strip().lower()
-    use_ai_filter = ai_input == 'y'
-    
-    # 3. 캔들 조회 및 로컬 캐싱 (중복 수집 방어 쉴드 포함)
+    # 2. 캔들 조회 및 로컬 캐싱 (중복 수집 방어 쉴드 포함)
     try:
         candles_1m = await get_btc_candles(target_count=target_count)
     except Exception as e:
@@ -580,8 +591,8 @@ async def main():
         logger.error("[ERROR] No candles available. Backtest stopped.")
         return
         
-    # 4. 백테스터 기동
-    tester = SMCBtcBacktester(candles_1m=candles_1m, initial_capital=10000000.0, use_ai_filter=use_ai_filter)
+    # 3. 백테스터 기동 (수집 전용 모드이므로 use_ai_filter는 항상 False로 고정하여 100% 완벽한 피처 적재 보장)
+    tester = SMCBtcBacktester(candles_1m=candles_1m, initial_capital=10000000.0, use_ai_filter=False)
     tester.run()
 
 if __name__ == "__main__":
