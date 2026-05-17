@@ -459,7 +459,18 @@ class SMCBtcBacktester:
         self.cooldown_end_idx = current_idx + 2  # 1분봉 2개 = 120초
 
     def _print_final_summary(self):
-        total_pnl = self.capital - self.initial_capital
+        # 백테스트 종료 시점까지 아직 청산되지 않은 포지션이 보유 상태라면 종가 기준 평가액 반영
+        final_asset = self.capital
+        unrealized_str = ""
+        if self.current_pos and self.current_pos["remaining_qty"] > 0:
+            last_price = self.candles[-1]["close"]
+            qty = self.current_pos["remaining_qty"]
+            eval_val = last_price * qty
+            fee = eval_val * UPBIT_FEE_ONCE
+            final_asset += (eval_val - fee)
+            unrealized_str = f" (미청산 보유 평가액 {eval_val:,.0f}원 합산 반영)"
+
+        total_pnl = final_asset - self.initial_capital
         
         sl_count = sum(1 for t in self.trades if t['type'] == "SL")
         tp1_count = sum(1 for t in self.trades if t['type'] == "TP1")
@@ -473,7 +484,7 @@ class SMCBtcBacktester:
         print("="*70)
         print(f"- Simulated Candlesticks : 1m count = {len(self.candles):,} candles")
         print(f"- Initial Capital        : {self.initial_capital:,.0f} KRW")
-        print(f"- Final Capital          : {self.capital:,.0f} KRW")
+        print(f"- Final Capital          : {final_asset:,.0f} KRW{unrealized_str}")
         print(f"- Total Realized PnL     : {total_pnl:+,.0f} KRW (Rate: {total_pnl / self.initial_capital * 100:+.2f}%)")
         print(f"- Trade Execution count  : {len(self.trades)} trades (SL: {sl_count}, TP1: {tp1_count}, TP2: {tp2_count})")
         print(f"- TP2 Hit Ratio (WinRate): {win_rate:.2f}%")
