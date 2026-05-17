@@ -117,22 +117,29 @@ def _is_uptrend(past_1m_candles: list) -> bool:
 async def get_btc_candles(target_count: int = 10000) -> list:
     """
     비트코인(KRW-BTC) 1분봉 데이터를 대량 수집합니다.
-    로컬 캐시파일(ai/btc_candles_1m.csv)이 존재하면 즉시 로드하고, 없을 경우 업비트 API에서 다운로드해 캐싱합니다.
+    로컬 캐시파일에 충분한 데이터가 들어있다면 업비트 서버를 호출하지 않고 로컬 슬라이싱하여 중복 수집을 방지합니다.
     """
     ai_dir = os.path.join(PROJECT_ROOT, "ai")
     os.makedirs(ai_dir, exist_ok=True)
     csv_path = os.path.join(ai_dir, "btc_candles_1m.csv")
     
+    cached_candles = []
     if os.path.exists(csv_path):
-        logger.info(f"[CACHE-HIT] 로컬 비트코인 분봉 캐시 데이터를 파일로부터 읽어옵니다: {csv_path}")
-        df = pd.read_csv(csv_path)
-        # 시간 문자열 정규화 및 오래된 순 정렬
-        df['time'] = pd.to_datetime(df['time'])
-        df.sort_values(by='time', ascending=True, inplace=True)
-        df['time'] = df['time'].dt.strftime('%Y-%m-%d %H:%M:%S')
-        return df.to_dict('records')
-        
-    logger.warning("[CACHE-MISS] 로컬 캐시 데이터가 없습니다. 업비트 OpenAPI로부터 원격 수집을 개시합니다...")
+        try:
+            df = pd.read_csv(csv_path)
+            df['time'] = pd.to_datetime(df['time'])
+            df.sort_values(by='time', ascending=True, inplace=True)
+            df['time'] = df['time'].dt.strftime('%Y-%m-%d %H:%M:%S')
+            cached_candles = df.to_dict('records')
+            
+            # 캐시 데이터가 요청 갯수 이상 들어있는 경우 즉시 슬라이싱해서 리턴 (중복 수집 및 네트워크 낭비 100% 방지)
+            if len(cached_candles) >= target_count:
+                logger.info(f"[CACHE-HIT] 충분한 로컬 캐시 데이터({len(cached_candles)}개)를 감지하여 원격 다운로드 없이 즉시 마지막 {target_count}개 캔들을 슬라이싱 활용합니다.")
+                return cached_candles[-target_count:]
+        except Exception as e:
+            logger.error(f"[CACHE-ERROR] 로컬 캐시 로드 오류, 재수집을 실행합니다: {e}")
+
+    logger.warning("[CACHE-MISS] 로컬 캐시 데이터가 부족하거나 존재하지 않아 업비트 OpenAPI로부터 수집을 진행합니다...")
     from core.api.upbit_api import UpbitAPI
     
     api = UpbitAPI(access_key="temp", secret_key="temp")
@@ -169,29 +176,35 @@ async def get_btc_candles(target_count: int = 10000) -> list:
         last_utc_time = res[-1]["candle_date_time_utc"]
         to_time = last_utc_time.replace("T", " ")
         
-        # 속도 제한 우회용 대기
         await asyncio.sleep(0.15)
         
     await api.close()
     
-    # 시간 순서로 정렬 (과거에서 미래 순)
     all_candles.reverse()
     
-    # 캐시 파일 저장
-    df_cache = pd.DataFrame(all_candles)
-    df_cache.to_csv(csv_path, index=False)
-    logger.info(f"[CACHE-SAVE] 수집 완료된 분봉 데이터를 로컬 캐시에 안전하게 보관했습니다: {csv_path}")
-    
-    return all_candles
+    # 기존 캐시가 있었다면 병합하여 중복 제거 저장
+    if cached_candles:
+        df_new = pd.DataFrame(all_candles)
+        df_old = pd.DataFrame(cached_candles)
+        df_combined = pd.concat([df_old, df_new]).drop_duplicates(subset=['time']).sort_values(by='time')
+        df_combined.to_csv(csv_path, index=False)
+        logger.info(f"[CACHE-MERGE] 신규 데이터와 기존 캐시를 안전하게 병합 저장 완료했습니다: {csv_path}")
+        return df_combined.to_dict('records')[-target_count:]
+    else:
+        df_cache = pd.DataFrame(all_candles)
+        df_cache.to_csv(csv_path, index=False)
+        logger.info(f"[CACHE-SAVE] 신규 분봉 데이터를 로컬 캐시에 안전하게 보관했습니다: {csv_path}")
+        return all_candles
 
 class SMCBtcBacktester:
     """
     실거래 V1SmcBot과 100% 동일하게 동작하는 비트코인 백테스팅 시뮬레이터입니다.
     """
-    def __init__(self, candles_1m: list, initial_capital: float = 10000000.0):
+    def __init__(self, candles_1m: list, initial_capital: float = 10000000.0, use_ai_filter: bool = False):
         self.candles = candles_1m
         self.initial_capital = initial_capital
         self.capital = initial_capital
+        self.use_ai_filter = use_ai_filter
         
         self.state = "MONITORING" # MONITORING, STANDBY, IN_POSITION, COOLDOWN
         self.active_poi = None
@@ -204,6 +217,21 @@ class SMCBtcBacktester:
         
         # AI 피처 계산용 무부하 Mock 봇 인스턴스 바인딩 (동일 피처 연산 보장)
         self.mock_bot = V1SmcBot(symbol="KRW-BTC", api_handler=None, webhook_url=None)
+        
+        # AI 필터 가중치 로드
+        self.ai_model = None
+        if self.use_ai_filter:
+            try:
+                import xgboost as xgb
+                model_path = os.path.join(PROJECT_ROOT, "ai", "smc_ai_filter.json")
+                if os.path.exists(model_path):
+                    self.ai_model = xgb.Booster()
+                    self.ai_model.load_model(model_path)
+                    logger.info(f"💾 [SMC AI 백테스터] 최신 XGBoost AI 가중치 주입 완료: {model_path}")
+                else:
+                    logger.warning(f"⚠️ [SMC AI 백테스터] AI 가중치 파일이 없습니다: {model_path}. 필터링 없이 진입합니다.")
+            except Exception as e:
+                logger.error(f"[SMC AI 백테스터] XGBoost 모델 로딩 중 에러 발생: {e}")
         
     def run(self):
         logger.info(f"[RUN-BACKTEST] 비트코인 SMC 전략 백테스트 기동 (총 분봉수: {len(self.candles)}개)")
@@ -340,13 +368,43 @@ class SMCBtcBacktester:
             if qty <= 0.0 or entry_val < MIN_ORDER_KRW:
                 return # 진입 자금 전면 부족
                 
-        # 예수금 전격 차감
-        self.capital -= total_spent
-        
         # 7. AI 6대 피처 연산 (Mock 봇에 캔들 캐시 이식 후 함수 direct 호출)
         self.mock_bot._candles_poi = candles_5m
         self.mock_bot._candles_entry = recent_20_1m
-        features = self.mock_bot._calculate_ai_features(current_price=price, sl_price=sl)
+        features = self.mock_bot._calculate_ai_features(
+            current_price=price, 
+            sl_price=sl, 
+            entry_time=self.candles[idx]["time"]
+        )
+        
+        # 8. AI 성공확률 예측 및 실전 차단 쉴드 작동
+        if self.use_ai_filter and self.ai_model:
+            try:
+                import xgboost as xgb
+                # XGBoost 피처 순서 정밀 매칭
+                feature_names = ["entry_hour", "atr_5m", "rsi_5m", "disparity_5m", "fvg_size_ratio", "volume_ma_ratio"]
+                feature_values = [features[name] for name in feature_names]
+                
+                dmatrix = xgb.DMatrix([feature_values], feature_names=feature_names)
+                pred_prob = float(self.ai_model.predict(dmatrix)[0])
+                
+                from strategy.v1_smc.params import AI_PROB_THRESHOLD
+                if pred_prob < AI_PROB_THRESHOLD:
+                    logger.info(
+                        f"🛡️ [SMC AI 차단] 진입 보류 | 시간: {self.candles[idx]['time']} | "
+                        f"예측 승률: {pred_prob*100:.2f}% (진입 임계값: {AI_PROB_THRESHOLD*100:.1f}%) -> 타점 Skip"
+                    )
+                    return # 진입 무산
+                else:
+                    logger.info(
+                        f"🔥 [SMC AI 승인] 진입 허가 | 시간: {self.candles[idx]['time']} | "
+                        f"예측 승률: {pred_prob*100:.2f}% (진입 임계값: {AI_PROB_THRESHOLD*100:.1f}%)"
+                    )
+            except Exception as e:
+                logger.error(f"[SMC AI 예측 오류] AI 필터링 실패 (기본 진입 허용): {e}")
+
+        # 예수금 전격 차감 (AI 승인 완료 후 비로소 가용한 예수금 락업 집행)
+        self.capital -= total_spent
         
         self.current_pos = {
             "entry_price": price,
@@ -495,12 +553,25 @@ class SMCBtcBacktester:
 
 async def main():
     print("\n" + "="*70)
-    print(" [SYSTEM] BTC-KRW SMC Backtesting Process Initiated")
+    print(" [SYSTEM] BTC-KRW SMC Backtesting & AI Simulation Process Initiated")
     print("="*70)
     
-    # 1. 10,000개 분봉 캔들 조회 및 로컬 캐싱
+    # 1. 테스트 기간 입력받기 (중복 수집 및 불필요 다운로드 차단용)
+    days_input = input("💡 백테스트 및 시뮬레이션을 수행할 기간(일수)을 입력하세요 [기본값: 35] (엔터 입력 시 35일): ").strip()
+    test_days = 35
+    if days_input.isdigit():
+        test_days = int(days_input)
+    
+    target_count = test_days * 1440 # 1일 = 1440분봉
+    print(f"📊 수집 및 분석 목표 분봉 캔들 갯수: {target_count:,}개 ({test_days}일분)")
+    
+    # 2. AI 필터 활성화 여부 선택
+    ai_input = input("🤖 이미 학습된 XGBoost AI 필터를 활성화하여 백테스트를 돌릴까요? (y: AI필터 테스트만 수행 / n: 기본 백테스트 및 피처 수집) [y/n] [기본값: n]: ").strip().lower()
+    use_ai_filter = ai_input == 'y'
+    
+    # 3. 캔들 조회 및 로컬 캐싱 (중복 수집 방어 쉴드 포함)
     try:
-        candles_1m = await get_btc_candles(target_count=50000)
+        candles_1m = await get_btc_candles(target_count=target_count)
     except Exception as e:
         logger.critical(f"[CRITICAL] Candlestick fetching failed: {e}")
         return
@@ -509,8 +580,8 @@ async def main():
         logger.error("[ERROR] No candles available. Backtest stopped.")
         return
         
-    # 2. 백테스터 기동
-    tester = SMCBtcBacktester(candles_1m=candles_1m, initial_capital=10000000.0)
+    # 4. 백테스터 기동
+    tester = SMCBtcBacktester(candles_1m=candles_1m, initial_capital=10000000.0, use_ai_filter=use_ai_filter)
     tester.run()
 
 if __name__ == "__main__":
