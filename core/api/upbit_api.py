@@ -105,16 +105,14 @@ class UpbitAPI:
         url = f"{self.BASE_URL}{path}"
         session = await self.get_session()
         
-        # REST API 구분에 맞춰 헤더용 JWT 발급
-        if method.upper() == "GET":
-            token = self._create_jwt_token(query_params=params)
-        else:
-            token = self._create_jwt_token(post_body=data)
-            
         headers = {
-            "Authorization": token,
             "Accept": "application/json"
         }
+        if self.access_key != "temp":
+            if method.upper() == "GET":
+                headers["Authorization"] = self._create_jwt_token(query_params=params)
+            else:
+                headers["Authorization"] = self._create_jwt_token(post_body=data)
 
         try:
             async with session.request(method, url, params=params, json=data, headers=headers) as response:
