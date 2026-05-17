@@ -661,12 +661,20 @@ class V1SmcBot:
         rs = avg_gain / avg_loss
         return 100.0 - (100.0 / (1.0 + rs))
 
-    def _calculate_ai_features(self, current_price: float, sl_price: float) -> dict:
+    def _calculate_ai_features(self, current_price: float, sl_price: float, entry_time: Optional[str] = None) -> dict:
         """실시간 진입 타점 시점의 6대 핵심 변동성 피처 데이터를 동적으로 추출합니다."""
         import datetime
         
         # 1. 진입 시간대 (Hour)
-        entry_hour = datetime.datetime.now().hour
+        if entry_time:
+            try:
+                dt = datetime.datetime.strptime(entry_time, '%Y-%m-%d %H:%M:%S')
+                entry_hour = dt.hour
+            except Exception:
+                entry_hour = datetime.datetime.now().hour
+        else:
+            entry_hour = datetime.datetime.now().hour
+            entry_time = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         
         # 2. 5분봉 기준 ATR
         atr_5m = calculate_atr(self._candles_poi, period=ATR_PERIOD)
@@ -693,6 +701,7 @@ class V1SmcBot:
         volume_ma_ratio = last_vol_1m / avg_vol_1m if avg_vol_1m > 0 else 1.0
         
         return {
+            "entry_time": entry_time,
             "entry_hour": float(entry_hour),
             "atr_5m": float(atr_5m),
             "rsi_5m": float(rsi_5m),
@@ -718,6 +727,13 @@ class V1SmcBot:
             row = self._pos.features.copy()
             row["label"] = label
             row["symbol"] = self.symbol
+            
+            # 중복 적재 방어 장치 (Redundancy Shield)
+            if os.path.isfile(csv_path):
+                df_existing = pd.read_csv(csv_path)
+                if "entry_time" in df_existing.columns and row["entry_time"] in df_existing["entry_time"].values:
+                    logger.info(f"🛡️ [SMC AI 중복 방어] 이미 기록된 매매 데이터입니다 (진입시각: {row['entry_time']}). 스킵합니다.")
+                    return
             
             df_row = pd.DataFrame([row])
             file_exists = os.path.isfile(csv_path)
