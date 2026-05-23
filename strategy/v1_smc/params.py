@@ -62,8 +62,8 @@ ENTRY_CANDLE_COUNT: int = 20
 ATR_PERIOD: int = 14
 
 # FVG 갭 크기가 (ATR × 배수) 이상이어야 유효한 FVG로 인정
-# 코인은 변동성이 강하므로 노이즈를 필터링하기 위해 0.25배 이상을 기준으로 삼습니다.
-FVG_ATR_MULTIPLIER: float = 0.25
+# 코인은 변동성이 강하므로 노이즈를 필터링하지만, 거래 빈도를 높이기 위해 0.15배를 기준으로 삼습니다.
+FVG_ATR_MULTIPLIER: float = 0.15
 
 # ATR 계산 불가 시 예외 처리를 위해 사용하는 고정 비율 fallback (현재가 대비 0.3%)
 FVG_MIN_SIZE_RATIO: float = 0.003
@@ -99,8 +99,8 @@ SELL_SIDE: str = "ask"  # 매도 (Ask)
 # [AI 하이브리드 필터 파라미터 (선택 사항)]
 # ─────────────────────────────────────────────────
 
-# AI가 판단한 성공 확률이 이 값 이상일 때만 진입을 승인합니다. (기본값: 55%)
-AI_PROB_THRESHOLD: float = 0.55
+# AI가 판단한 성공 확률이 이 값 이상일 때만 진입을 승인합니다. (기본값: 40%)
+AI_PROB_THRESHOLD: float = 0.40
 
 # 데이터 수집 모드 활성화 여부
 # True 일 경우 AI 필터가 비활성이거나 점수가 낮아도 필터링을 skip하고 진입하여 데이터베이스(trading_data_for_ai.csv)에 매매 기록을 지속적으로 누적합니다.

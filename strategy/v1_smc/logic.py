@@ -351,7 +351,7 @@ class V1SmcBot:
             # AI 승률 예측 모델이 로드되어 있는 경우 예측 판정
             if self._ai_model is not None:
                 import pandas as pd
-                feature_cols = ["entry_hour", "atr_5m", "rsi_5m", "disparity_5m", "fvg_size_ratio", "volume_ma_ratio"]
+                feature_cols = ["entry_hour", "atr_5m", "rsi_5m", "bb_percent_b_5m", "fvg_size_ratio", "mfi_5m"]
                 input_df = pd.DataFrame([[features[c] for c in feature_cols]], columns=feature_cols)
                 
                 try:
@@ -661,6 +661,40 @@ class V1SmcBot:
         rs = avg_gain / avg_loss
         return 100.0 - (100.0 / (1.0 + rs))
 
+    def _calculate_mfi_5m(self) -> float:
+        """최근 5분봉 15개를 토대로 MFI(Money Flow Index) 14를 순수 산술 연산합니다."""
+        if len(self._candles_poi) < 15:
+            return 50.0  # 데이터 부족 시 중립 50
+            
+        target_candles = self._candles_poi[-15:]
+        typical_prices = []
+        raw_money_flows = []
+        
+        for c in target_candles:
+            high = float(c.get("high", c["close"]))
+            low = float(c.get("low", c["close"]))
+            close = float(c["close"])
+            vol = float(c.get("volume", 0.0))
+            
+            tp = (high + low + close) / 3.0
+            typical_prices.append(tp)
+            raw_money_flows.append(tp * vol)
+            
+        pos_flow = 0.0
+        neg_flow = 0.0
+        
+        for i in range(1, len(typical_prices)):
+            if typical_prices[i] > typical_prices[i-1]:
+                pos_flow += raw_money_flows[i]
+            elif typical_prices[i] < typical_prices[i-1]:
+                neg_flow += raw_money_flows[i]
+                
+        if neg_flow == 0:
+            return 100.0 if pos_flow > 0 else 50.0
+            
+        mfr = pos_flow / neg_flow
+        return 100.0 - (100.0 / (1.0 + mfr))
+
     def _calculate_ai_features(self, current_price: float, sl_price: float, entry_time: Optional[str] = None) -> dict:
         """실시간 진입 타점 시점의 6대 핵심 변동성 피처 데이터를 동적으로 추출합니다."""
         import datetime
@@ -676,38 +710,46 @@ class V1SmcBot:
             entry_hour = datetime.datetime.now().hour
             entry_time = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         
-        # 2. 5분봉 기준 ATR
-        atr_5m = calculate_atr(self._candles_poi, period=ATR_PERIOD)
+        # 2. 5분봉 기준 ATR (다중 코인 통합 학습을 위해 현재가 대비 비율(%)로 정규화)
+        raw_atr_5m = calculate_atr(self._candles_poi, period=ATR_PERIOD)
+        atr_5m = (raw_atr_5m / current_price) * 100 if current_price > 0 else 0.0
         
         # 3. 5분봉 기준 Wilder RSI 14
         rsi_5m = self._calculate_rsi_5m()
         
-        # 4. 5분봉 기준 20일 이평선 이격도
+        # 4. 5분봉 볼린저 밴드 %B (변동성 반영 이격도)
         closes_all = [float(c["close"]) for c in self._candles_poi]
         ma_20_len = min(20, len(closes_all))
-        if ma_20_len > 0:
-            ma20_5m = sum(closes_all[-ma_20_len:]) / ma_20_len
-            disparity_5m = current_price / ma20_5m if ma20_5m > 0 else 1.0
-        else:
-            disparity_5m = 1.0
+        bb_percent_b_5m = 0.5  # 디폴트값 (중간)
+        
+        if ma_20_len > 1:  # 표준편차 계산을 위해 최소 2개 캔들 필요
+            closes_20 = closes_all[-ma_20_len:]
+            ma20_5m = sum(closes_20) / ma_20_len
             
+            import math
+            variance = sum((x - ma20_5m) ** 2 for x in closes_20) / (ma_20_len - 1)
+            std_dev = math.sqrt(variance)
+            
+            upper_band = ma20_5m + (std_dev * 2)
+            lower_band = ma20_5m - (std_dev * 2)
+            
+            if (upper_band - lower_band) > 0:
+                bb_percent_b_5m = (current_price - lower_band) / (upper_band - lower_band)
+                
         # 5. FVG 갭 크기 대비 현재가 비율 (지정 손절 리스크 거리 비율)
         fvg_size_ratio = abs(current_price - sl_price) / current_price if current_price > 0 else 0.0
         
-        # 6. 최근 20분 1분봉 평균 거래량 대비 현재 진입 봉의 거래량 배율
-        vols_1m = [float(c["volume"]) for c in self._candles_entry]
-        avg_vol_1m = sum(vols_1m) / len(vols_1m) if vols_1m else 1.0
-        last_vol_1m = float(self._candles_entry[-1]["volume"]) if self._candles_entry else 0.0
-        volume_ma_ratio = last_vol_1m / avg_vol_1m if avg_vol_1m > 0 else 1.0
+        # 6. 5분봉 기준 실시간 자금 흐름 지수 (MFI 14)
+        mfi_5m = self._calculate_mfi_5m()
         
         return {
             "entry_time": entry_time,
             "entry_hour": float(entry_hour),
             "atr_5m": float(atr_5m),
             "rsi_5m": float(rsi_5m),
-            "disparity_5m": float(disparity_5m),
+            "bb_percent_b_5m": float(bb_percent_b_5m),
             "fvg_size_ratio": float(fvg_size_ratio),
-            "volume_ma_ratio": float(volume_ma_ratio)
+            "mfi_5m": float(mfi_5m)
         }
 
     def _record_ai_data(self, label: int):

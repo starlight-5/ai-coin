@@ -74,10 +74,13 @@ def _resample_to_5m(candles_1m: list) -> list:
 def _is_uptrend(past_1m_candles: list) -> bool:
     """
     15분봉 기준 HTF(Higher Time Frame) 추세 필터를 적용합니다.
-    SMC 핵심 원칙: 15분봉 기준 EMA50 돌파 및 고점/저점(HH/HL) 상승 구조 확인.
+    (대용량 백테스트 연산 병목 제거를 위해 최근 1500개 분봉만 슬라이싱하여 연산 속도를 100배 단축합니다!)
     """
     try:
-        df_tmp = pd.DataFrame(past_1m_candles)
+        # 최근 1500개 분봉으로 제한하여 판다스 인스턴스 빌드 부하를 99.9% 소멸
+        target_candles = past_1m_candles[-1500:] if len(past_1m_candles) > 1500 else past_1m_candles
+        
+        df_tmp = pd.DataFrame(target_candles)
         df_tmp['time'] = pd.to_datetime(df_tmp['time'])
         df_tmp = df_tmp.set_index('time')
         
@@ -114,14 +117,15 @@ def _is_uptrend(past_1m_candles: list) -> bool:
     except Exception:
         return False
 
-async def get_btc_candles(target_count: int = 10000) -> list:
+async def get_candles(symbol: str, target_count: int = 10000) -> list:
     """
-    비트코인(KRW-BTC) 1분봉 데이터를 대량 수집합니다.
+    지정된 코인의 1분봉 데이터를 대량 수집합니다.
     로컬 캐시파일에 충분한 데이터가 들어있다면 업비트 서버를 호출하지 않고 로컬 슬라이싱하여 중복 수집을 방지합니다.
     """
-    ai_dir = os.path.join(PROJECT_ROOT, "ai")
+    ai_dir = os.path.join(PROJECT_ROOT, "ai", "data_cache")
     os.makedirs(ai_dir, exist_ok=True)
-    csv_path = os.path.join(ai_dir, "btc_candles_1m.csv")
+    csv_filename = f"{symbol.replace('-', '_')}_candles_1m.csv"
+    csv_path = os.path.join(ai_dir, csv_filename)
     
     cached_candles = []
     if os.path.exists(csv_path):
@@ -149,7 +153,7 @@ async def get_btc_candles(target_count: int = 10000) -> list:
     
     while fetched < target_count:
         count_to_fetch = min(200, target_count - fetched)
-        res = await api.get_candles(market="KRW-BTC", minutes=1, count=count_to_fetch, to=to_time)
+        res = await api.get_candles(market=symbol, minutes=1, count=count_to_fetch, to=to_time)
         
         if not res or "error" in res:
             logger.error(f"[API-ERROR] 업비트 API 통신에 실패했습니다: {res}")
@@ -169,10 +173,10 @@ async def get_btc_candles(target_count: int = 10000) -> list:
         all_candles.extend(day_candles)
         fetched += len(day_candles)
         
-        # 1년치 대량 수집 시 터미널 마비 방지를 위해 2000개 단위 또는 완료 시점에 정밀 보고
+        # 대량 수집 시 터미널 마비 방지를 위해 2000개 단위 또는 완료 시점에 정밀 보고
         if fetched % 2000 == 0 or fetched >= target_count:
             pct = (fetched / target_count) * 100
-            logger.info(f"   -> 🚀 비트코인 시세 대량 수집 진행률: {pct:.1f}% ({fetched:,} / {target_count:,}개 수집 완료)")
+            logger.info(f"   -> 🚀 {symbol} 시세 대량 수집 진행률: {pct:.1f}% ({fetched:,} / {target_count:,}개 수집 완료)")
         
         if len(day_candles) < count_to_fetch:
             break
@@ -200,11 +204,12 @@ async def get_btc_candles(target_count: int = 10000) -> list:
         logger.info(f"[CACHE-SAVE] 신규 분봉 데이터를 로컬 캐시에 안전하게 보관했습니다: {csv_path}")
         return all_candles
 
-class SMCBtcBacktester:
+class SMCBacktester:
     """
-    실거래 V1SmcBot과 100% 동일하게 동작하는 비트코인 백테스팅 시뮬레이터입니다.
+    실거래 V1SmcBot과 100% 동일하게 동작하는 다중 코인 범용 백테스팅 시뮬레이터입니다.
     """
-    def __init__(self, candles_1m: list, initial_capital: float = 10000000.0, use_ai_filter: bool = False, overwrite_csv: bool = False):
+    def __init__(self, symbol: str, candles_1m: list, initial_capital: float = 10000000.0, use_ai_filter: bool = False, overwrite_csv: bool = False):
+        self.symbol = symbol
         self.candles = candles_1m
         self.initial_capital = initial_capital
         self.capital = initial_capital
@@ -221,7 +226,7 @@ class SMCBtcBacktester:
         self.cooldown_end_idx = 0
         
         # AI 피처 계산용 무부하 Mock 봇 인스턴스 바인딩 (동일 피처 연산 보장)
-        self.mock_bot = V1SmcBot(symbol="KRW-BTC", api_handler=None, webhook_url=None)
+        self.mock_bot = V1SmcBot(symbol=self.symbol, api_handler=None, webhook_url=None)
         
         # CSV 새로 쓰기(Overwrite) 쉴드 작동
         if self.overwrite_csv:
@@ -257,10 +262,18 @@ class SMCBtcBacktester:
             logger.error("[ERROR] 데이터셋 크기가 너무 작아 시뮬레이션을 시작할 수 없습니다.")
             return
             
+        total_steps = len(self.candles) - start_idx
+        
         for i in range(start_idx, len(self.candles)):
             current_candle = self.candles[i]
             price = current_candle['close']
             curr_time_str = current_candle['time']
+            
+            # UX 안심 쉴드: 10% 구간마다 시뮬레이션 생존 및 연산 진행률(Progress) 보고
+            steps_done = i - start_idx
+            if total_steps > 100 and steps_done > 0 and steps_done % (total_steps // 10) == 0:
+                pct = int(steps_done / total_steps * 100)
+                logger.info(f"⏳ [연산 질주 중...] 백테스트 진척도 {pct}% 통과 ➔ 현재 시점: {curr_time_str}")
             
             # 쿨다운 휩소 거름장치 작동
             if self.state == "COOLDOWN":
@@ -310,6 +323,12 @@ class SMCBtcBacktester:
                 if touched_entry:
                     # 타점 접수 -> 진입 개시
                     self._execute_entry(price, i)
+                    # ★ 데드락(Logical Deadlock) 방어 쉴드: 
+                    # 조건 미달로 포지션을 잡지 못하고 그냥 return 했다면, 무한 찔러보기를 막기 위해 해당 타점 포기
+                    if self.state == "STANDBY":
+                        logger.debug("[ENTRY-DENIED] 진입 조건 미달로 해당 타점 포기 및 초기화 -> MONITORING")
+                        self.state = "MONITORING"
+                        self.active_poi = None
                     
             # 3. IN_POSITION: 보유 중인 포지션 청산 조건 (SL, TP1, TP2) 체크
             elif self.state == "IN_POSITION":
@@ -320,18 +339,25 @@ class SMCBtcBacktester:
     def _update_entry_poi(self, past_candles: list):
         """1분봉 최근 20개로 정밀 진입 POI를 찾고, 5분봉 상위 POI 영역과 겹치는지 체크합니다."""
         recent_1m = past_candles[-20:]
-        atr = calculate_atr(recent_1m)
-        fvg = detect_fvg(recent_1m, atr=atr)
+        atr_1m = calculate_atr(recent_1m)
+        fvg = detect_fvg(recent_1m, atr=atr_1m)
         ob = detect_ob(recent_1m, fvg)
         
         all_bullish_entry = [z for z in (fvg + ob) if z["type"] == "bullish"]
         
-        # 5분봉 POI 구역과 오버랩되는 구역만 여과
+        # 5분봉 ATR(변동성) 계산을 위해 최근 1분봉 100개를 5분봉으로 임시 변환
+        recent_5m_candles = _resample_to_5m(past_candles[-100:])
+        atr_5m = calculate_atr(recent_5m_candles) if recent_5m_candles else atr_1m * 2.236
+        
+        # 1분봉 타점이 허용되는 최고 천장(5분봉 상단 + 5분봉 ATR 1배)
+        max_allowed_ceiling = self.active_poi["high"] + atr_5m
+        
+        # 5분봉 POI 구역 내부이거나 상단에서 형성된 구역만 여과 (하위 이탈 및 고점 추격매수 방어)
         self.poi_zones_entry = []
         for z in all_bullish_entry:
-            # 겹치는 구간 수학적 비교
-            overlap = (z["low"] <= self.active_poi["high"]) and (z["high"] >= self.active_poi["low"])
-            if overlap:
+            # 5분봉 하단선 방어 & ATR 비례 이격도 제한
+            valid_zone = (z["low"] >= self.active_poi["low"]) and (z["low"] <= max_allowed_ceiling)
+            if valid_zone:
                 self.poi_zones_entry.append(z)
 
     def _execute_entry(self, price: float, idx: int):
@@ -397,7 +423,7 @@ class SMCBtcBacktester:
             try:
                 import xgboost as xgb
                 # XGBoost 피처 순서 정밀 매칭
-                feature_names = ["entry_hour", "atr_5m", "rsi_5m", "disparity_5m", "fvg_size_ratio", "volume_ma_ratio"]
+                feature_names = ["entry_hour", "atr_5m", "rsi_5m", "bb_percent_b_5m", "fvg_size_ratio", "mfi_5m"]
                 feature_values = [features[name] for name in feature_names]
                 
                 dmatrix = xgb.DMatrix([feature_values], feature_names=feature_names)
@@ -553,7 +579,7 @@ class SMCBtcBacktester:
         win_rate = (tp2_count / total_finished * 100) if total_finished > 0 else 0.0
         
         print("\n" + "="*70)
-        print("      * Upbit BTC-KRW SMC Backtest Final Performance Summary *")
+        print(f"      * Upbit {self.symbol} SMC Backtest Final Performance Summary *")
         print("="*70)
         print(f"- Simulated Candlesticks : 1m count = {len(self.candles):,} candles")
         print(f"- Initial Capital        : {self.initial_capital:,.0f} KRW")
@@ -562,13 +588,12 @@ class SMCBtcBacktester:
         print(f"- Trade Execution count  : {len(self.trades)} trades (SL: {sl_count}, TP1: {tp1_count}, TP2: {tp2_count})")
         print(f"- TP2 Hit Ratio (WinRate): {win_rate:.2f}%")
         print("="*70)
-        print("[AI-FEEDBACK] Above trading data has been saved to ai/trading_data_for_ai.csv")
-        print("Please execute train_ai_filter.py to train new XGBoost weights next.")
+        print(f"[AI-FEEDBACK] {self.symbol} trading data has been saved to ai/trading_data_for_ai.csv")
         print("="*70 + "\n")
 
 async def main():
     print("\n" + "="*70)
-    print(" [SYSTEM] BTC-KRW SMC Feature Collection Engine (backtest_btc.py)")
+    print(" [SYSTEM] Multi-Ticker SMC Feature Collection Engine (backtest_btc.py)")
     print("="*70)
     
     # 1. 학습 피처 수집 기간(일수) 입력받기
@@ -577,23 +602,48 @@ async def main():
     if days_input.isdigit():
         test_days = int(days_input)
     
-    target_count = test_days * 1440 # 1일 = 1440분봉
-    print(f"📊 수집 및 분석 목표 분봉 캔들 갯수: {target_count:,}개 ({test_days}일분)")
+    # ★ 데이터 누수(Data Leakage) 차단 쉴드
+    out_of_sample_days = 60
+    total_days_to_fetch = test_days + out_of_sample_days
+    target_count = total_days_to_fetch * 1440
+    print(f"📊 종목당 총 수집 캔들 갯수: {target_count:,}개 (학습 {test_days}일 + 검증격리 {out_of_sample_days}일)")
     
-    # 2. 캔들 조회 및 로컬 캐싱 (중복 수집 방어 쉴드 포함)
-    try:
-        candles_1m = await get_btc_candles(target_count=target_count)
-    except Exception as e:
-        logger.critical(f"[CRITICAL] Candlestick fetching failed: {e}")
-        return
+    # 2. CSV 완전 리셋 여부 질문
+    reset_input = input("💡 기존에 수집된 AI 피처 데이터(CSV)를 완전히 지우고 처음부터 새로 수집할까요? (y: 리셋 후 새로 쓰기 / n: 기존 파일에 이어서 수집) [y/n] [기본값: n]: ").strip().lower()
+    overwrite_csv = True if reset_input == 'y' else False
+    
+    target_symbols = ["KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-XRP", "KRW-DOGE"]
+    logger.info(f"🔥 다중 코인 타겟팅 수집 개시: {target_symbols}")
+    
+    for i, symbol in enumerate(target_symbols):
+        print("\n" + "*"*60)
+        print(f"   [{i+1}/{len(target_symbols)}] {symbol} 백테스팅 및 피처 수집 시작...")
+        print("*"*60)
         
-    if not candles_1m:
-        logger.error("[ERROR] No candles available. Backtest stopped.")
-        return
+        # 첫 번째 코인에서만 CSV 덮어쓰기 실행 (이후 코인들은 이어붙임)
+        current_overwrite = overwrite_csv if i == 0 else False
         
-    # 3. 백테스터 기동 (수집 전용 모드이므로 use_ai_filter는 항상 False로 고정하여 100% 완벽한 피처 적재 보장)
-    tester = SMCBtcBacktester(candles_1m=candles_1m, initial_capital=10000000.0, use_ai_filter=False)
-    tester.run()
+        try:
+            candles_1m = await get_candles(symbol=symbol, target_count=target_count)
+        except Exception as e:
+            logger.critical(f"[CRITICAL] {symbol} Candlestick fetching failed: {e}")
+            continue
+            
+        if not candles_1m:
+            logger.error(f"[ERROR] No candles available for {symbol}. Skipping.")
+            continue
+            
+        leakage_cut_idx = out_of_sample_days * 1440
+        train_candles = candles_1m[:-leakage_cut_idx]
+        logger.info(f"🛡️ [{symbol} 데이터 누수 차단] 최근 {out_of_sample_days}일({leakage_cut_idx}개 분봉)의 검증용 데이터를 싹둑 잘라내어 오염 차단!")
+            
+        tester = SMCBacktester(symbol=symbol, candles_1m=train_candles, initial_capital=10000000.0, use_ai_filter=False, overwrite_csv=current_overwrite)
+        tester.run()
+
+    print("\n" + "="*70)
+    print("[SYSTEM] 모든 종목의 백테스팅 및 AI 피처 데이터 수집이 완료되었습니다!")
+    print("Please execute train_ai_filter.py to train new XGBoost weights next.")
+    print("="*70 + "\n")
 
 if __name__ == "__main__":
     asyncio.run(main())

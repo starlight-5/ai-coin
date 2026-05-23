@@ -8,11 +8,11 @@ XGBoost Classifier 모델을 학습시켜 실시간 매수 진입 시의 성공 
 
 [학습용 6대 핵심 변동성 피처(Features)]
 1. entry_hour      : 진입 시간대 (24시간 순환 주기 분석)
-2. atr_5m          : 5분봉 기준 실시간 변동성 크기 (ATR)
+2. atr_5m          : 5분봉 기준 실시간 변동성 크기 (현재 가격 대비 % 비율로 정규화됨)
 3. rsi_5m          : 5분봉 기준 실시간 RSI 강도 (과매수/과매도 피처)
-4. disparity_5m    : 5분봉 기준 20선 이격도 (추세 위치 추적)
+4. bb_percent_b_5m : 5분봉 볼린저 밴드 %B (변동성을 반영한 고점/저점 과매수/과매도 추적)
 5. fvg_size_ratio  : 진입 시 FVG 갭 크기 및 손절가 대비 리스크율
-6. volume_ma_ratio : 20봉 평균 거래량 대비 현재 진입 봉의 거래량 급증 배율 (세력 수급 추적)
+6. mfi_5m          : 5분봉 기준 MFI 자금 유입 강도 (RSI의 거래량 버전)
 """
 
 import os
@@ -54,7 +54,7 @@ def train_model():
 
         # 2. 피처(X)와 라벨(y) 분리
         # 종목코드 및 원시 데이터는 제외하고 오직 순수 시장 변동성 지표만 피처로 사용합니다.
-        feature_cols = ["entry_hour", "atr_5m", "rsi_5m", "disparity_5m", "fvg_size_ratio", "volume_ma_ratio"]
+        feature_cols = ["entry_hour", "atr_5m", "rsi_5m", "bb_percent_b_5m", "fvg_size_ratio", "mfi_5m"]
         
         # 없는 열이 있다면 채워줍니다.
         for col in feature_cols:
