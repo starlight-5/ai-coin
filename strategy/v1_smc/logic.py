@@ -29,15 +29,16 @@ import logging
 import time
 import math
 from typing import Dict, Any, List, Optional
+import pandas as pd
 
 from core.api_handler import UpbitApiHandler
 from strategy.v1_smc.state import BotState, DailyStats, PositionInfo
 from strategy.v1_smc.params import (
     DAILY_DRAWDOWN_LIMIT, TRADE_RISK_RATIO, ATR_PERIOD,
-    KILL_SWITCH_CHECK_INTERVAL_SEC, STANDBY_RECALC_INTERVAL_SEC,
+    KILL_SWITCH_CHECK_INTERVAL_SEC,
     POI_CANDLE_COUNT, ENTRY_CANDLE_COUNT,
     TP1_CLOSE_RATIO, BUY_SIDE, SELL_SIDE,
-    MIN_ORDER_KRW, AI_PROB_THRESHOLD, COLLECT_DATA_MODE,
+    AI_PROB_THRESHOLD, COLLECT_DATA_MODE,
 )
 from strategy.v1_smc.poi_detector import (
     detect_fvg, detect_ob, is_price_in_poi, calculate_atr
@@ -302,13 +303,37 @@ class V1SmcBot:
             )
 
     async def _state_standby(self, current_price: float):
-        """[STANDBY 상태] 1분봉 캔들을 분석하여 하위 상승 FVG 지지 조건 확인 시 즉시 시장가 매수를 가동합니다."""
+        """[STANDBY 상태] 1분봉 CHoCH(구조 전환) 감지 시 즉시 시장가 매수를 가동합니다.
+
+        [변경 — 1분봉 FVG → CHoCH]
+        기존: 1분봉 FVG가 형성된 후 가격이 그 FVG 안에 들어와야 진입 (2단계)
+        변경: 최근 10개 1분봉의 최고점을 가격이 상향 돌파하면 즉시 진입 (1단계)
+        → 진입 빈도 대폭 상승, SMC 반등 확인 원칙은 유지
+        """
         if self._is_ordering:
             return
 
-        # 가격이 5분봉 지지 POI 구간 아래로 한참 벗어났다면, 지지 실패로 판단하고 MONITORING 상태로 후퇴
-        if self._active_poi and current_price < self._active_poi["bottom"] * 0.985:
-            logger.warning(f"[{self.symbol}] 가격이 POI 하단선 이하로 과도 이탈 ➔ 지지 실패로 보아 MONITORING 복귀")
+        # 가격이 5분봉 POI 구간을 벗어났다면 MONITORING 복귀 (백테스트와 동일 기준)
+        if self._active_poi:
+            # ① 위로 1% 이상 돌파 → 눌림목 아님, 이미 반등 완료
+            if current_price > self._active_poi["top"] * 1.01:
+                logger.warning(f"[{self.symbol}] 가격이 POI 상단선 위로 1% 이상 돌파 ➔ 눌림목 소멸, MONITORING 복귀")
+                self._state = BotState.MONITORING
+                self._active_poi = None
+                return
+            # ② 아래로 1.5% 이상 이탈 → 지지 실패
+            if current_price < self._active_poi["bottom"] * 0.985:
+                logger.warning(f"[{self.symbol}] 가격이 POI 하단선 이하로 과도 이탈 ➔ 지지 실패로 보아 MONITORING 복귀")
+                self._state = BotState.MONITORING
+                self._active_poi = None
+                return
+
+        # ─── HTF(15분봉) 추세 필터: 역추세 롱 칼날잡기 원천 차단 ───
+        # 15분봉 EMA50 위에 현재가가 있을 때만 진입 허용 (대세 상승 확인)
+        if not self._is_uptrend():
+            logger.info(
+                f"[{self.symbol}] HTF 추세 필터 차단 ➔ 현재가가 15분봉 EMA50 아래. 역추세 롱 진입 거부하고 MONITORING 복귀."
+            )
             self._state = BotState.MONITORING
             self._active_poi = None
             return
@@ -318,159 +343,152 @@ class V1SmcBot:
         if not self._candles_entry:
             return
 
-        # 1분봉 기준 FVG 갭 구간 추출
-        atr_1m = calculate_atr(self._candles_entry, period=ATR_PERIOD)
-        fvg_1m = detect_fvg(self._candles_entry, atr=atr_1m)
-        bullish_fvg_1m = [z for z in fvg_1m if z["type"] == "bullish"]
+        # [진입 조건]: 1분봉 CHoCH(구조 전환) — 최근 10봉 고점을 현재가가 상향 돌파
+        if not self._detect_choch_1m(self._candles_entry, current_price):
+            return
 
-        # [진입 조건]: 1분봉상 상승 FVG가 새로이 생성되었고, 실시간 가격이 그 FVG 갭 범위(bottom ~ top) 내에 지지받는 중일 때
-        valid_fvg = None
-        for fvg in bullish_fvg_1m:
-            if fvg["bottom"] <= current_price <= fvg["top"]:
-                valid_fvg = fvg
+        logger.info(f"⚡ [{self.symbol}] 1분봉 CHoCH(구조 전환) 감지! 직전 고점 돌파 확인 → 즉시 시장가 매수 주문 집행 시작.")
+        self._is_ordering = True
+
+        # 1단계: 구조적 스윙 로우 기반 손절가(SL) 산출
+        sl_price = calc_sl_price(self._candles_entry, direction="long")
+        if not sl_price or sl_price >= current_price:
+            # 안전 장치: 손절가가 현재가와 같거나 큰 오류 방지를 위해 강제로 현재가 대비 1.5% 하단으로 fallback 설정
+            sl_price = current_price * 0.985
+
+        # 최소 변동폭(Risk 거리가 0.8% 이상이어야 거래 손익비 성립) — 백테스트와 동일: 미달 시 진입 거부
+        risk_percent = (current_price - sl_price) / current_price
+        if risk_percent < 0.008:
+            logger.warning(f"[{self.symbol}] 리스크 거리({risk_percent:.2%}) 0.8% 미달 ➔ 손익비 불성립, 진입 거부")
+            self._is_ordering = False
+            return
+
+        # [AI 하이브리드 필터 연산 및 판정]
+        features = self._calculate_ai_features(current_price, sl_price)
+
+        # AI 승률 예측 모델이 로드되어 있는 경우 예측 판정
+        if self._ai_model is not None:
+            import pandas as pd
+            feature_cols = ["entry_hour", "atr_5m", "rsi_5m", "bb_percent_b_5m", "fvg_size_ratio", "mfi_5m"]
+            input_df = pd.DataFrame([[features[c] for c in feature_cols]], columns=feature_cols)
+
+            try:
+                if hasattr(self._ai_model, "predict_proba"):
+                    prob = float(self._ai_model.predict_proba(input_df)[0][1])
+                else:
+                    import xgboost as xgb
+                    dtrain = xgb.DMatrix(input_df)
+                    prob = float(self._ai_model.predict(dtrain)[0])
+
+                logger.info(f"🤖 [{self.symbol}] AI 필터 성공 예측 확률: {prob:.2%}")
+
+                # 성공 확률이 설정된 임계치(기본값 55%)보다 작다면 차단 판정
+                if prob < AI_PROB_THRESHOLD:
+                    # 만약 데이터 수집 모드(COLLECT_DATA_MODE)가 활성화되어 있지 않다면 진입을 무산시킵니다.
+                    if not COLLECT_DATA_MODE:
+                        logger.warning(f"⛔ [{self.symbol}] AI 필터 차단: 예측 성공률({prob:.2%})이 진입 한도({AI_PROB_THRESHOLD:.2%})에 못 미칩니다. 진입 스킵.")
+                        await send_discord_message(
+                            self.webhook_url,
+                            f"⛔ **[{self.symbol}] SMC 진입 차단 (AI 필터 스킵)**\n"
+                            f"- 현재가: `{current_price:,.0f}원` | 예측 성공률: `{prob:.2%}` (기준: `{AI_PROB_THRESHOLD:.2%}`)\n"
+                            f"- 판단: 휩소 가능성 우려 ➔ 거래 차단 완료"
+                        )
+                        self._is_ordering = False
+                        self._state = BotState.MONITORING
+                        self._active_poi = None
+                        return
+                    else:
+                        logger.info(f"📝 [{self.symbol}] [AI 데이터 수집 모드 우회] 성공률이 낮지만 데이터 수집을 위해 진입을 단행합니다. (확률: {prob:.2%})")
+            except Exception as e:
+                logger.error(f"[{self.symbol}] AI 필터 예측 연산 중 예외 발생 (건너뜀): {e}")
+
+        # 2단계: 실시간 계좌 총자산에 의거한 2% 리스크 수량 산출
+        total_capital = await self._api.get_total_capital()
+        buy_qty = calc_qty(total_capital, TRADE_RISK_RATIO, current_price, sl_price)
+
+        if buy_qty <= 0.0:
+            logger.warning(f"[{self.symbol}] 리스크 계산에 기반한 매수 수량이 0이므로 매매를 건너뜁니다.")
+            self._is_ordering = False
+            self._state = BotState.MONITORING
+            self._active_poi = None
+            return
+
+        # 3단계: 업비트 시장가 매수 주문 전송 (ord_type='price' ➔ 매수 총 원화 금액 전달)
+        buy_budget = buy_qty * current_price
+        order_res = await self._api.place_order(
+            market=self.symbol,
+            side=BUY_SIDE,
+            qty=0.0,  # 시장가 매수는 금액만 기입
+            price=buy_budget,
+            ord_type="price"
+        )
+
+        if "error" in order_res:
+            logger.error(f"[{self.symbol}] 시장가 매수 주문 접수 실패: {order_res}")
+            self._is_ordering = False
+            self._state = BotState.MONITORING
+            self._active_poi = None
+            return
+
+        uuid_str = order_res.get("uuid", "")
+        logger.info(f"[{self.symbol}] 시장가 매수 접수 성공 ➔ UUID: {uuid_str}. 주문 체결 동기화 대기...")
+
+        # 시장가 주문 체결 스냅샷 대기 (체결 잔고 동기화를 위해 2.5초 대기)
+        await asyncio.sleep(2.5)
+
+        # 4단계: 체결 완료된 계좌 평단가 및 취득 수량 동기화
+        actual_qty = await self._api.get_balance(self.symbol.split("-")[1])
+        if actual_qty <= 0.0:
+            # 재조회 시도
+            await asyncio.sleep(1.5)
+            actual_qty = await self._api.get_balance(self.symbol.split("-")[1])
+
+        if actual_qty <= 0.0:
+            logger.error(f"[{self.symbol}] 주문 체결 후 실제 자산 수량이 확인되지 않습니다. 파이프라인 정지 후 복귀.")
+            self._is_ordering = False
+            self._state = BotState.MONITORING
+            self._active_poi = None
+            return
+
+        # 실제 계좌 평단 조회
+        accounts = await self._api.api.get_accounts()
+        avg_entry_price = current_price
+        for acc in accounts:
+            if acc.get("currency") == self.symbol.split("-")[1]:
+                avg_entry_price = float(acc.get("avg_buy_price", current_price))
                 break
 
-        if valid_fvg:
-            logger.info(f"⚡ [{self.symbol}] 1분봉 Bullish FVG 지지 타점 일치! 즉시 시장가 매수 주문 집행 시작.")
-            self._is_ordering = True
-            
-            # 1단계: 구조적 스윙 로우 기반 손절가(SL) 산출
-            sl_price = calc_sl_price(self._candles_entry, direction="long")
-            if not sl_price or sl_price >= current_price:
-                # 안전 장치: 손절가가 현재가와 같거나 큰 오류 방지를 위해 강제로 현재가 대비 1.5% 하단으로 fallback 설정
-                sl_price = current_price * 0.985
-            
-            # 최소 변동폭(Risk 거리가 0.8% 이상이어야 거래 손익비 성립)
-            risk_percent = (current_price - sl_price) / current_price
-            if risk_percent < 0.008:
-                sl_price = current_price * 0.992  # 최소 0.8% 리스크 폭 강제 확보
+        # 5단계: 1차(TP1) 및 2차 익절가(TP2) 최종 세팅
+        tp1_price = calc_tp1(avg_entry_price, sl_price)
+        tp2_price = calc_tp2(avg_entry_price, sl_price, self._candles_poi)
 
-            # [AI 하이브리드 필터 연산 및 판정]
-            features = self._calculate_ai_features(current_price, sl_price)
-            
-            # AI 승률 예측 모델이 로드되어 있는 경우 예측 판정
-            if self._ai_model is not None:
-                import pandas as pd
-                feature_cols = ["entry_hour", "atr_5m", "rsi_5m", "bb_percent_b_5m", "fvg_size_ratio", "mfi_5m"]
-                input_df = pd.DataFrame([[features[c] for c in feature_cols]], columns=feature_cols)
-                
-                try:
-                    if hasattr(self._ai_model, "predict_proba"):
-                        prob = float(self._ai_model.predict_proba(input_df)[0][1])
-                    else:
-                        import xgboost as xgb
-                        dtrain = xgb.DMatrix(input_df)
-                        prob = float(self._ai_model.predict(dtrain)[0])
-                        
-                    logger.info(f"🤖 [{self.symbol}] AI 필터 성공 예측 확률: {prob:.2%}")
-                    
-                    # 성공 확률이 설정된 임계치(기본값 55%)보다 작다면 차단 판정
-                    if prob < AI_PROB_THRESHOLD:
-                        # 만약 데이터 수집 모드(COLLECT_DATA_MODE)가 활성화되어 있지 않다면 진입을 무산시킵니다.
-                        if not COLLECT_DATA_MODE:
-                            logger.warning(f"⛔ [{self.symbol}] AI 필터 차단: 예측 성공률({prob:.2%})이 진입 한도({AI_PROB_THRESHOLD:.2%})에 못 미칩니다. 진입 스킵.")
-                            await send_discord_message(
-                                self.webhook_url,
-                                f"⛔ **[{self.symbol}] SMC 진입 차단 (AI 필터 스킵)**\n"
-                                f"- 현재가: `{current_price:,.0f}원` | 예측 성공률: `{prob:.2%}` (기준: `{AI_PROB_THRESHOLD:.2%}`)\n"
-                                f"- 판단: 휩소 가능성 우려 ➔ 거래 차단 완료"
-                            )
-                            self._is_ordering = False
-                            self._state = BotState.MONITORING
-                            self._active_poi = None
-                            return
-                        else:
-                            logger.info(f"📝 [{self.symbol}] [AI 데이터 수집 모드 우회] 성공률이 낮지만 데이터 수집을 위해 진입을 단행합니다. (확률: {prob:.2%})")
-                except Exception as e:
-                    logger.error(f"[{self.symbol}] AI 필터 예측 연산 중 예외 발생 (건너뜀): {e}")
+        # 포지션 정보 객체 저장
+        self._pos.entry_price = avg_entry_price
+        self._pos.total_qty = actual_qty
+        self._pos.remaining_qty = actual_qty
+        self._pos.sl_price = sl_price
+        self._pos.initial_sl_price = sl_price
+        self._pos.tp1_price = tp1_price
+        self._pos.tp2_price = tp2_price
+        self._pos.tp1_hit = False
+        self._pos.order_uuid = uuid_str
+        self._pos.features = features
 
-            # 2단계: 실시간 계좌 총자산에 의거한 2% 리스크 수량 산출
-            total_capital = await self._api.get_total_capital()
-            buy_qty = calc_qty(total_capital, TRADE_RISK_RATIO, current_price, sl_price)
+        self._state = BotState.IN_POSITION
+        self._is_ordering = False
 
-            if buy_qty <= 0.0:
-                logger.warning(f"[{self.symbol}] 리스크 계산에 기반한 매수 수량이 0이므로 매매를 건너뜁니다.")
-                self._is_ordering = False
-                self._state = BotState.MONITORING
-                self._active_poi = None
-                return
-
-            # 3단계: 업비트 시장가 매수 주문 전송 (ord_type='price' ➔ 매수 총 원화 금액 전달)
-            buy_budget = buy_qty * current_price
-            order_res = await self._api.place_order(
-                market=self.symbol,
-                side=BUY_SIDE,
-                qty=0.0,  # 시장가 매수는 금액만 기입
-                price=buy_budget,
-                ord_type="price"
-            )
-
-            if "error" in order_res:
-                logger.error(f"[{self.symbol}] 시장가 매수 주문 접수 실패: {order_res}")
-                self._is_ordering = False
-                self._state = BotState.MONITORING
-                self._active_poi = None
-                return
-
-            uuid_str = order_res.get("uuid", "")
-            logger.info(f"[{self.symbol}] 시장가 매수 접수 성공 ➔ UUID: {uuid_str}. 주문 체결 동기화 대기...")
-
-            # 시장가 주문 체결 스냅샷 대기 (체결 잔고 동기화를 위해 2.5초 대기)
-            await asyncio.sleep(2.5)
-
-            # 4단계: 체결 완료된 계좌 평단가 및 취득 수량 동기화
-            actual_qty = await self._api.get_balance(self.symbol.split("-")[1])
-            if actual_qty <= 0.0:
-                # 재조회 시도
-                await asyncio.sleep(1.5)
-                actual_qty = await self._api.get_balance(self.symbol.split("-")[1])
-
-            if actual_qty <= 0.0:
-                logger.error(f"[{self.symbol}] 주문 체결 후 실제 자산 수량이 확인되지 않습니다. 파이프라인 정지 후 복귀.")
-                self._is_ordering = False
-                self._state = BotState.MONITORING
-                self._active_poi = None
-                return
-
-            # 실제 계좌 평단 조회
-            accounts = await self._api.api.get_accounts()
-            avg_entry_price = current_price
-            for acc in accounts:
-                if acc.get("currency") == self.symbol.split("-")[1]:
-                    avg_entry_price = float(acc.get("avg_buy_price", current_price))
-                    break
-
-            # 5단계: 1차(TP1) 및 2차 익절가(TP2) 최종 세팅
-            tp1_price = calc_tp1(avg_entry_price, sl_price)
-            tp2_price = calc_tp2(avg_entry_price, sl_price, self._candles_poi)
-
-            # 포지션 정보 객체 저장
-            self._pos.entry_price = avg_entry_price
-            self._pos.total_qty = actual_qty
-            self._pos.remaining_qty = actual_qty
-            self._pos.sl_price = sl_price
-            self._pos.initial_sl_price = sl_price
-            self._pos.tp1_price = tp1_price
-            self._pos.tp2_price = tp2_price
-            self._pos.tp1_hit = False
-            self._pos.order_uuid = uuid_str
-            self._pos.features = features
-
-            self._state = BotState.IN_POSITION
-            self._is_ordering = False
-
-            logger.info(
-                f"🚀 [{self.symbol}] 포지션 매수 체결 완료 ➔ IN_POSITION 진입!\n"
-                f"- 평단가: {avg_entry_price:,.0f}원 | 수량: {actual_qty}개 (총액: {avg_entry_price * actual_qty:,.0f}원)\n"
-                f"- 손절가(SL): {sl_price:,.0f}원 | 1차익절(TP1): {tp1_price:,.0f}원 | 2차익절(TP2): {tp2_price:,.0f}원"
-            )
-            await send_discord_message(
-                self.webhook_url,
-                f"🚀 **[{self.symbol}] SMC 롱 진입 완료 (시장가 매수)**\n"
-                f"- 평단가: `{avg_entry_price:,.0f}원` | 매수 수량: `{actual_qty}개` (진입총액: `{avg_entry_price * actual_qty:,.0f} KRW`)\n"
-                f"- 손절가(SL): `{sl_price:,.0f}원` (허용 리스크율: `-{risk_percent:.2%}`)\n"
-                f"- 1차 목표(TP1): `{tp1_price:,.0f}원` | 2차 최종(TP2): `{tp2_price:,.0f}원`"
-            )
+        logger.info(
+            f"🚀 [{self.symbol}] 포지션 매수 체결 완료 ➔ IN_POSITION 진입!\n"
+            f"- 평단가: {avg_entry_price:,.0f}원 | 수량: {actual_qty}개 (총액: {avg_entry_price * actual_qty:,.0f}원)\n"
+            f"- 손절가(SL): {sl_price:,.0f}원 | 1차익절(TP1): {tp1_price:,.0f}원 | 2차익절(TP2): {tp2_price:,.0f}원"
+        )
+        await send_discord_message(
+            self.webhook_url,
+            f"🚀 **[{self.symbol}] SMC 롱 진입 완료 (시장가 매수)**\n"
+            f"- 평단가: `{avg_entry_price:,.0f}원` | 매수 수량: `{actual_qty}개` (진입총액: `{avg_entry_price * actual_qty:,.0f} KRW`)\n"
+            f"- 손절가(SL): `{sl_price:,.0f}원` (허용 리스크율: `-{risk_percent:.2%}`)\n"
+            f"- 1차 목표(TP1): `{tp1_price:,.0f}원` | 2차 최종(TP2): `{tp2_price:,.0f}원`"
+        )
 
     async def _state_in_position(self, current_price: float):
         """[IN_POSITION 상태] 실시간 현재가를 감시하여 손절가 터치, 1차 익절(분할), 2차 익절 도달을 판정합니다."""
@@ -643,6 +661,86 @@ class V1SmcBot:
     # ==========================================
     # [SMC AI 하이브리드 필터 헬퍼 메서드]
     # ==========================================
+    def _detect_choch_1m(self, candles_1m: List[Dict[str, Any]], current_price: float) -> bool:
+        """
+        1분봉 CHoCH(Change of Character, 구조 전환) 감지.
+
+        [판정 기준]
+        5분봉 POI 안에서 눌리는 동안, 최근 10개 1분봉의 최고점(Lower High)을
+        현재 가격이 상향 돌파하면 반등 구조 전환(CHoCH)으로 판정하여 즉시 진입합니다.
+
+        [기존 방식 대비 장점]
+        - 기존: 1분봉 FVG 형성 후 가격이 그 FVG 안에 들어와야 진입 (2단계 조건)
+        - 변경: 직전 고점 돌파 하나만 확인 (1단계 조건) → 같은 POI 터치에서 훨씬 자주 발생
+        """
+        if len(candles_1m) < 5:
+            return False
+
+        # 현재 봉 이전 최대 10개 봉에서 최고점(Lower High 대역) 추출
+        lookback = candles_1m[-11:-1]
+        if not lookback:
+            return False
+
+        prev_swing_high = max(float(c.get("high", 0)) for c in lookback)
+        triggered = current_price > prev_swing_high
+
+        if triggered:
+            logger.debug(
+                f"[{self.symbol}] CHoCH 감지! 현재가 {current_price:,.0f} > 직전고점 {prev_swing_high:,.0f} → 진입 개시"
+            )
+        return triggered
+
+    def _is_uptrend(self) -> bool:
+        """
+        15분봉 기준 HTF(Higher Time Frame) 추세 필터.
+        현재가가 EMA50 위에 있을 때만 상승 추세로 판정합니다.
+
+        [변경 이유 — HH/HL 구조 조건 제거]
+        FVG/OB 진입은 눌림목(Pullback) 구간에서 발생하는데,
+        눌림목이면 최근 저가가 이전보다 낮아지므로 HH/HL 조건이 False가 됩니다.
+        즉, HH/HL 조건이 SMC의 핵심 타점 자체를 차단하는 역효과를 냈습니다.
+        EMA50(12.5시간 추세) 단독으로 대세 방향 필터로 충분합니다.
+        백테스터(backtest_btc.py)와 동일한 로직을 유지합니다.
+        """
+        try:
+            candles = self._candles_poi  # 5분봉 캐시 활용
+            if not candles or len(candles) < 60:
+                return False  # 데이터 부족 시 진입 차단 (백테스트와 동일)
+
+            df_tmp = pd.DataFrame(candles)
+            # 업비트 캔들 키 매핑
+            if "candle_date_time_kst" in df_tmp.columns:
+                df_tmp["time"] = pd.to_datetime(df_tmp["candle_date_time_kst"])
+            elif "time" in df_tmp.columns:
+                df_tmp["time"] = pd.to_datetime(df_tmp["time"])
+            else:
+                return True
+
+            df_tmp = df_tmp.set_index("time")
+
+            # 5분봉 → 15분봉 리샘플링
+            df_15m = df_tmp.resample("15min").agg({
+                "close": "last",
+            }).dropna()
+
+            if len(df_15m) < 60:
+                return True  # 데이터 부족 시 필터 통과
+
+            closes_15m = df_15m["close"].values
+
+            # EMA50 대비 현재가 위치 확인 (유일한 HTF 필터)
+            ema50 = pd.Series(closes_15m).ewm(span=50, adjust=False).mean().iloc[-1]
+            result = float(closes_15m[-1]) > float(ema50)
+
+            logger.debug(
+                f"[{self.symbol}] HTF 추세 필터 → 현재가: {closes_15m[-1]:,.0f} | EMA50: {ema50:,.0f} → {'상승 ✅' if result else '하락/횡보 ❌'}"
+            )
+            return result
+
+        except Exception as e:
+            logger.warning(f"[{self.symbol}] HTF 추세 필터 연산 실패 ({e}), 필터 통과 처리")
+            return True  # 예외 발생 시 보수적으로 통과
+
     def _calculate_rsi_5m(self) -> float:
         """최근 5분봉 15개를 토대로 Wilder RSI 14를 순수 산술 연산합니다."""
         if len(self._candles_poi) < 15:

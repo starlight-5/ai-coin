@@ -83,12 +83,22 @@ def train_model():
 
         # 4. XGBoost Classifier 모델 파라미터 세팅 및 피팅
         # 코인 변동성 휩소 노이즈 오버피팅을 방지하기 위해 보수적인 max_depth(3~4)를 설정합니다.
+
+        # 클래스 불균형 보정: 승리(1) 데이터가 손실(0) 대비 적으므로, scale_pos_weight를 이용해
+        # 모델이 '승리' 패턴을 학습하는 데 더 높은 가중치를 부여합니다.
+        # scale_pos_weight = count(loss) / count(win) → 손실 대비 승리 샘플의 상대적 희소성 보정
+        n_loss = int((y_train == 0).sum())
+        n_win  = int((y_train == 1).sum())
+        scale_pos_weight = n_loss / n_win if n_win > 0 else 1.0
+        print(f"- 클래스 불균형 보정 weight: {scale_pos_weight:.2f} (손실 {n_loss}개 / 승리 {n_win}개)")
+
         model = XGBClassifier(
             n_estimators=80,
             learning_rate=0.06,
             max_depth=3,
             subsample=0.8,
             colsample_bytree=0.8,
+            scale_pos_weight=scale_pos_weight,  # 클래스 불균형 자동 보정
             random_state=42,
             use_label_encoder=False,
             eval_metric="logloss"

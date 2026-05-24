@@ -71,48 +71,31 @@ def _resample_to_5m(candles_1m: list) -> list:
     df_5m['time'] = df_5m['time'].dt.strftime('%Y-%m-%d %H:%M:%S')
     return df_5m.to_dict('records')
 
-def _is_uptrend(past_1m_candles: list) -> bool:
+def _is_uptrend(candles_15m: list) -> bool:
     """
     15분봉 기준 HTF(Higher Time Frame) 추세 필터를 적용합니다.
-    (대용량 백테스트 연산 병목 제거를 위해 최근 1500개 분봉만 슬라이싱하여 연산 속도를 100배 단축합니다!)
+    (미리 연산된 15분봉 리스트를 받아 O(1) 속도로 처리)
+
+    [변경 이유 — HH/HL 구조 조건 제거]
+    이전 버전은 EMA50 + HH/HL(최근 5봉 vs 이전 5봉 비교) AND 조건이었으나,
+    SMC 전략 특성상 FVG/OB 터치는 '눌림목(Pullback)' 구간에서 발생합니다.
+    눌림목 = 최근 저가가 이전보다 낮아지는 구간 = HH/HL 조건이 False가 되는 순간.
+    즉, HH/HL 조건이 SMC의 핵심 진입 타점 자체를 차단하는 역효과를 냈습니다.
+    EMA50(12.5시간 추세) 하나만으로 대세 방향 필터로 충분합니다.
     """
     try:
-        # 최근 1500개 분봉으로 제한하여 판다스 인스턴스 빌드 부하를 99.9% 소멸
-        target_candles = past_1m_candles[-1500:] if len(past_1m_candles) > 1500 else past_1m_candles
-        
-        df_tmp = pd.DataFrame(target_candles)
-        df_tmp['time'] = pd.to_datetime(df_tmp['time'])
-        df_tmp = df_tmp.set_index('time')
-        
-        df_15m = df_tmp.resample('15min').agg({
-            'open': 'first',
-            'high': 'max',
-            'low': 'min',
-            'close': 'last'
-        }).dropna()
-
-        if len(df_15m) < 60:
+        if len(candles_15m) < 60:
             return False
 
-        closes_15m = df_15m['close'].values
+        # 최근 100개만 슬라이싱하여 Series 연산 부하 최소화
+        closes_15m = [float(c['close']) for c in candles_15m[-100:]]
 
-        # 1. EMA50 지수이동평균 대비 현재 가격 돌파 확인
+        # EMA50 지수이동평균 대비 현재 가격 위치 확인 (유일한 HTF 필터)
+        import pandas as pd
         ema50 = pd.Series(closes_15m).ewm(span=50, adjust=False).mean().iloc[-1]
         current_price = closes_15m[-1]
-        ema_uptrend = current_price > ema50
 
-        # 2. HH/HL 가격 구조 확인 (최근 5봉의 스윙 폭이 이전 5봉 대비 우상향인지 판정)
-        highs_15m = df_15m['high'].values
-        lows_15m  = df_15m['low'].values
-
-        prev_high = highs_15m[-10:-5].max()
-        curr_high = highs_15m[-5:].max()
-        prev_low  = lows_15m[-10:-5].min()
-        curr_low  = lows_15m[-5:].min()
-
-        structure_uptrend = (curr_high > prev_high) and (curr_low > prev_low)
-
-        return ema_uptrend and structure_uptrend
+        return current_price > ema50
 
     except Exception:
         return False
@@ -218,7 +201,6 @@ class SMCBacktester:
         
         self.state = "MONITORING" # MONITORING, STANDBY, IN_POSITION, COOLDOWN
         self.active_poi = None
-        self.poi_zones_entry = []
         self.active_poi_candidates = []
         
         self.current_pos = None
@@ -252,6 +234,59 @@ class SMCBacktester:
                     logger.warning(f"⚠️ [SMC AI 백테스터] AI 가중치 파일이 없습니다: {model_path}. 필터링 없이 진입합니다.")
             except Exception as e:
                 logger.error(f"[SMC AI 백테스터] XGBoost 모델 로딩 중 에러 발생: {e}")
+        
+        # O(1) 슬라이싱을 위한 5분봉, 15분봉 전역 Pre-computing
+        logger.info(f"🚀 [OPTIMIZATION] 전체 1분봉({len(self.candles)}개)을 5분봉 및 15분봉으로 사전 병렬 변환합니다...")
+        df_all = pd.DataFrame(self.candles)
+        df_all['time'] = pd.to_datetime(df_all['time'])
+        df_all.set_index('time', inplace=True)
+        
+        df_5m_full = df_all.resample('5min').agg({
+            'open': 'first',
+            'high': 'max',
+            'low': 'min',
+            'close': 'last',
+            'volume': 'sum'
+        }).dropna().reset_index()
+        df_5m_full['time'] = df_5m_full['time'].dt.strftime('%Y-%m-%d %H:%M:%S')
+        self.all_5m_candles = df_5m_full.to_dict('records')
+        
+        df_15m_full = df_all.resample('15min').agg({
+            'open': 'first',
+            'high': 'max',
+            'low': 'min',
+            'close': 'last',
+            'volume': 'sum'
+        }).dropna().reset_index()
+        df_15m_full['time'] = df_15m_full['time'].dt.strftime('%Y-%m-%d %H:%M:%S')
+        self.all_15m_candles = df_15m_full.to_dict('records')
+
+        # Look-ahead Bias 방지를 위한 인덱스 매핑 (완성된 분봉만 사용)
+        self.idx_to_5m = []
+        self.idx_to_15m = []
+        idx_5m = 0
+        idx_15m = 0
+        
+        for c in self.candles:
+            curr_dt = datetime.strptime(c['time'], '%Y-%m-%d %H:%M:%S')
+            
+            while idx_5m < len(self.all_5m_candles):
+                bin_dt = datetime.strptime(self.all_5m_candles[idx_5m]['time'], '%Y-%m-%d %H:%M:%S')
+                if curr_dt >= bin_dt + timedelta(minutes=5):
+                    idx_5m += 1
+                else:
+                    break
+            self.idx_to_5m.append(idx_5m)
+            
+            while idx_15m < len(self.all_15m_candles):
+                bin_dt = datetime.strptime(self.all_15m_candles[idx_15m]['time'], '%Y-%m-%d %H:%M:%S')
+                if curr_dt >= bin_dt + timedelta(minutes=15):
+                    idx_15m += 1
+                else:
+                    break
+            self.idx_to_15m.append(idx_15m)
+            
+        logger.info("🚀 [OPTIMIZATION] 사전 변환 및 O(1) 인덱스 매핑 완료!")
         
     def run(self):
         logger.info(f"[RUN-BACKTEST] 비트코인 SMC 전략 백테스트 기동 (총 분봉수: {len(self.candles)}개)")
@@ -287,8 +322,8 @@ class SMCBacktester:
             if self.state == "MONITORING":
                 # 5분 간격(5분봉 마감 시점)으로 상위 POI 갱신
                 if i % 5 == 0:
-                    past_candles = self.candles[:i]
-                    candles_5m = _resample_to_5m(past_candles[-600:]) # 5분봉 120개 확보용
+                    candles_5m = self.all_5m_candles[:self.idx_to_5m[i]]
+                    candles_5m = candles_5m[-120:] if len(candles_5m) > 120 else candles_5m
                     
                     atr = calculate_atr(candles_5m)
                     fvg = detect_fvg(candles_5m, atr=atr)
@@ -303,30 +338,24 @@ class SMCBacktester:
                     self.state = "STANDBY"
                     self.active_poi = touched
                     logger.info(f"[TARGET-TOUCH] [{curr_time_str}] 5m POI 진입구역 터치 감지! -> STANDBY 대기 (POI: {touched['type_label']})")
-                    self._update_entry_poi(self.candles[:i])
                     
-            # 2. STANDBY: 진입 구역 이탈 체크 및 1분봉 정밀 타점 FVG 대기
+            # 2. STANDBY: 진입 구역 이탈 체크 및 1분봉 CHoCH(구조 전환) 대기
             elif self.state == "STANDBY":
                 # 5분봉 POI 상단선 1% 이상 돌파 시 강제 돌파 이탈로 판정해 모니터링 복귀
                 if price > self.active_poi["high"] * 1.01:
                     self.state = "MONITORING"
                     self.active_poi = None
-                    logger.info(f"[CANCEL-STANDBY] [{curr_time_str}] 5m POI 영역 위로 이탈 이탈 -> MONITORING 회귀")
+                    logger.info(f"[CANCEL-STANDBY] [{curr_time_str}] 5m POI 영역 위로 이탈 -> MONITORING 회귀")
                     continue
-                    
-                # 1분봉 20개 기준 정밀 진입 POI 동적 갱신
+
+                # 1분봉 CHoCH(구조 전환) 감지: 최근 10봉 고점 상향 돌파 시 즉시 진입
                 past_candles = self.candles[:i]
-                self._update_entry_poi(past_candles)
-                
-                # 1분봉 갭 터치 확인
-                touched_entry = is_price_in_poi(price, self.poi_zones_entry)
-                if touched_entry:
-                    # 타점 접수 -> 진입 개시
+                if self._detect_choch_1m(past_candles, price):
                     self._execute_entry(price, i)
-                    # ★ 데드락(Logical Deadlock) 방어 쉴드: 
-                    # 조건 미달로 포지션을 잡지 못하고 그냥 return 했다면, 무한 찔러보기를 막기 위해 해당 타점 포기
+                    # ★ 데드락 방어 쉴드:
+                    # HTF 필터 등 조건 미달로 진입 무산 시 무한 재시도 방지
                     if self.state == "STANDBY":
-                        logger.debug("[ENTRY-DENIED] 진입 조건 미달로 해당 타점 포기 및 초기화 -> MONITORING")
+                        logger.debug("[ENTRY-DENIED] 진입 조건 미달로 해당 타점 포기 -> MONITORING")
                         self.state = "MONITORING"
                         self.active_poi = None
                     
@@ -336,36 +365,42 @@ class SMCBacktester:
                 
         self._print_final_summary()
 
-    def _update_entry_poi(self, past_candles: list):
-        """1분봉 최근 20개로 정밀 진입 POI를 찾고, 5분봉 상위 POI 영역과 겹치는지 체크합니다."""
-        recent_1m = past_candles[-20:]
-        atr_1m = calculate_atr(recent_1m)
-        fvg = detect_fvg(recent_1m, atr=atr_1m)
-        ob = detect_ob(recent_1m, fvg)
-        
-        all_bullish_entry = [z for z in (fvg + ob) if z["type"] == "bullish"]
-        
-        # 5분봉 ATR(변동성) 계산을 위해 최근 1분봉 100개를 5분봉으로 임시 변환
-        recent_5m_candles = _resample_to_5m(past_candles[-100:])
-        atr_5m = calculate_atr(recent_5m_candles) if recent_5m_candles else atr_1m * 2.236
-        
-        # 1분봉 타점이 허용되는 최고 천장(5분봉 상단 + 5분봉 ATR 1배)
-        max_allowed_ceiling = self.active_poi["high"] + atr_5m
-        
-        # 5분봉 POI 구역 내부이거나 상단에서 형성된 구역만 여과 (하위 이탈 및 고점 추격매수 방어)
-        self.poi_zones_entry = []
-        for z in all_bullish_entry:
-            # 5분봉 하단선 방어 & ATR 비례 이격도 제한
-            valid_zone = (z["low"] >= self.active_poi["low"]) and (z["low"] <= max_allowed_ceiling)
-            if valid_zone:
-                self.poi_zones_entry.append(z)
+    def _detect_choch_1m(self, past_candles_1m: list, current_price: float) -> bool:
+        """
+        1분봉 CHoCH(Change of Character, 구조 전환) 감지.
+
+        [판정 기준]
+        5분봉 POI 안에서 눌리는 동안, 최근 10개 1분봉의 최고점(Lower High)을
+        현재 가격이 상향 돌파하면 반등 구조 전환(CHoCH)으로 판정하여 즉시 진입합니다.
+
+        [기존 방식 대비 장점]
+        - 기존: 1분봉 FVG 형성 후 가격이 그 FVG 안에 들어와야 진입 (2단계 조건)
+        - 변경: 직전 고점 돌파 하나만 확인 (1단계 조건) → 같은 POI 터치에서 훨씬 자주 발생
+        """
+        if len(past_candles_1m) < 5:
+            return False
+
+        # 현재 봉 이전 최대 10개 봉에서 최고점(Lower High 대역) 추출
+        lookback = past_candles_1m[-11:-1]
+        if not lookback:
+            return False
+
+        prev_swing_high = max(c['high'] for c in lookback)
+        triggered = current_price > prev_swing_high
+
+        if triggered:
+            logger.debug(
+                f"[CHoCH] 1분봉 구조 전환 감지! 현재가 {current_price:.2f} > 직전고점 {prev_swing_high:.2f} → 진입 개시"
+            )
+        return triggered
 
     def _execute_entry(self, price: float, idx: int):
         """SMC 전략 기준에 맞추어 포지션 매수를 집행합니다."""
         past_candles = self.candles[:idx]
         
         # 1. 15분 HTF 추세가 롱(상승)인지 확인 -> 역추세 칼날잡기 차단
-        if not _is_uptrend(past_candles):
+        candles_15m = self.all_15m_candles[:self.idx_to_15m[idx]]
+        if not _is_uptrend(candles_15m):
             return
             
         recent_20_1m = past_candles[-20:]
@@ -384,7 +419,8 @@ class SMCBacktester:
         tp1 = calc_tp1(price, sl)
         
         # 5분봉 POI 리샘플링 후 TP2 계산용 전달
-        candles_5m = _resample_to_5m(past_candles[-600:])
+        candles_5m = self.all_5m_candles[:self.idx_to_5m[idx]]
+        candles_5m = candles_5m[-120:] if len(candles_5m) > 120 else candles_5m
         fvg_5m = detect_fvg(candles_5m)
         bearish_fvgs = [z for z in fvg_5m if z["type"] == "bearish"]
         tp2 = calc_tp2(price, sl, candles_5m, bearish_fvgs)
@@ -637,7 +673,7 @@ async def main():
         train_candles = candles_1m[:-leakage_cut_idx]
         logger.info(f"🛡️ [{symbol} 데이터 누수 차단] 최근 {out_of_sample_days}일({leakage_cut_idx}개 분봉)의 검증용 데이터를 싹둑 잘라내어 오염 차단!")
             
-        tester = SMCBacktester(symbol=symbol, candles_1m=train_candles, initial_capital=10000000.0, use_ai_filter=False, overwrite_csv=current_overwrite)
+        tester = SMCBacktester(symbol=symbol, candles_1m=train_candles, initial_capital=10000000.0, use_ai_filter=True, overwrite_csv=current_overwrite)
         tester.run()
 
     print("\n" + "="*70)
